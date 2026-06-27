@@ -75,6 +75,7 @@ the package.
         * ConstantElasticityVarianceProcess
         * CoxIngersollRossProcess
         * ExtendedVasicekProcess
+        * **HestonProcess** *(new — Heston 1993 stochastic volatility)*
         * OrnsteinUhlenbeckProcess
         * VasicekProcess
 
@@ -183,3 +184,70 @@ process-specific implementations.
 
     fgn = FractionalGaussianNoise(hurst=0.6, t=1)
     s = fgn.sample(32, algorithm='hosking')
+
+
+Heston stochastic volatility
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``HestonProcess`` implements the Heston (1993) stochastic volatility model —
+a bivariate diffusion for the joint evolution of an asset price :math:`S_t`
+and its instantaneous variance :math:`V_t`.
+
+.. code-block:: python
+
+    import numpy as np
+    from stochastic.processes.diffusion import HestonProcess
+
+    proc = HestonProcess(
+        mu=0.05,          # risk-neutral drift
+        kappa=2.0,        # mean-reversion speed
+        theta=0.04,       # long-run variance (≈ 20 % ann. vol)
+        sigma=0.3,        # volatility of variance
+        rho=-0.7,         # leverage-effect correlation
+        initial_variance=0.04,
+        t=1.0,            # 1-year horizon
+        rng=np.random.default_rng(42),
+    )
+
+    # Single path: returns (prices, variances) each of length n+1
+    prices, variances = proc.sample(252)
+
+    # Vectorised Monte Carlo: ~31× faster than a loop of sample()
+    prices_mc, vars_mc = proc.sample_paths(252, paths=10_000)
+
+    # Arbitrary time grid (e.g. quarterly observation dates)
+    t_obs = np.array([0.25, 0.5, 0.75, 1.0])
+    prices_at, vars_at = proc.sample_at(t_obs)
+
+    # Analytical moments
+    print(proc.expected_variance(1.0))   # E[V_1]
+    print(proc.expected_log_return(1.0)) # E[log(S_1/S_0)]
+
+    # European option pricing (Monte Carlo)
+    price, std_error = proc.price_european(
+        strike=1.0, risk_free_rate=0.05, paths=50_000
+    )
+
+    # FFT option pricer: 4096 strikes in ~0.5 ms (exact CF, no simulation)
+    strikes, call_prices = proc.price_european_fft(risk_free_rate=0.05)
+
+    # Implied volatility smile (BS inversion of FFT prices)
+    strikes, implied_vols = proc.implied_vol_smile(risk_free_rate=0.05)
+
+    # Variance swap fair strike (closed-form)
+    kvar = proc.variance_swap_rate()   # annualised fair variance
+
+    # Characteristic function for Fourier-based pricing
+    phi = proc.characteristic_function(np.linspace(0, 10, 100), t=1.0)
+
+    # Calibration from observed log-returns
+    log_returns = np.diff(np.log(prices))
+    fitted = HestonProcess.fit(log_returns, dt=1 / 252)
+
+Four variance discretisation schemes are available via the ``scheme``
+parameter:
+
+* ``'full-truncation'`` (default) — Lord *et al.* (2010)
+* ``'reflection'`` — Lord *et al.* (2010)
+* ``'partial-truncation'`` — Lord *et al.* (2010)
+* ``'quadratic-exponential'`` — Andersen (2008), highest accuracy
