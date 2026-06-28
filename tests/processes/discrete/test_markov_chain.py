@@ -19,6 +19,12 @@ def test_markov_chain_sample(transition, initial, n):
         assert state in states
 
 
+def test_markov_chain_accepts_list_inputs_with_numpy_2():
+    instance = MarkovChain([[0.25, 0.75], [0.4, 0.6]], [0.25, 0.75])
+    assert instance.transition.shape == (2, 2)
+    assert instance.initial.shape == (2,)
+
+
 @pytest.mark.parametrize(
     "transition,initial",
     [
