@@ -9,7 +9,7 @@ Release Changelog
   Implements the log-Euler scheme for the price and Euler–Maruyama with
   full truncation (Lord *et al.*, 2010) for the variance.
 * Add ``HestonProcess.sample_paths(n, paths, initial, antithetic)`` for
-  vectorised Monte Carlo simulation (~31× faster than serial calls).
+  vectorised Monte Carlo simulation.
   Antithetic variates (``antithetic=True``) reduce Monte Carlo variance
   at no additional simulation cost.
 * Add ``HestonProcess.sample_at(times, initial)`` for simulation on
@@ -19,27 +19,24 @@ Release Changelog
 * Add ``scheme`` parameter to ``HestonProcess`` supporting four variance
   discretisation schemes: ``'full-truncation'`` (default), ``'reflection'``,
   ``'partial-truncation'`` (all from Lord *et al.*, 2010), and
-  ``'quadratic-exponential'`` (Andersen, 2008) which samples the exact
-  conditional distribution of :math:`V_{t+\Delta t}|V_t`.
+  ``'quadratic-exponential'`` (Andersen, 2008) which matches the
+  conditional mean and variance of :math:`V_{t+\Delta t}|V_t`.
 * Add analytical moment methods: ``expected_variance(t)``,
   ``variance_of_variance(t)``, and ``expected_log_return(t)``.
 * Add ``HestonProcess.price_european(strike, risk_free_rate, ...)`` —
   convenience Monte Carlo European option pricer with put-call parity.
 * Add ``HestonProcess.price_european_fft(risk_free_rate, ...)`` —
   Carr–Madan (1999) FFT option pricer: prices a full strike grid of N=4096
-  options simultaneously in ~0.5 ms, using the analytic characteristic
+  options simultaneously, using the analytic characteristic
   function; accuracy matches Gil–Pelaez quadrature to 4 decimal places.
 * Add ``HestonProcess.variance_swap_rate(t)`` — closed-form fair strike
   of a variance swap: :math:`K_{\mathrm{var}}=\theta+(V_0-\theta)(1-e^{-\kappa T})/(\kappa T)`.
 * Add ``HestonProcess.implied_vol_smile(risk_free_rate, ...)`` — Black-Scholes
   implied volatility surface extracted from the FFT option prices via
   Brent's method inversion; returns (strikes, implied_vols) arrays.
-* Add ``HestonProcess.fit(log_returns, dt)`` — MLE calibration from
-  observed log-return series.
 * Add ``HestonProcess.fit_to_smile(strikes, market_prices, risk_free_rate, t)`` —
   calibrate Heston parameters to a cross-section of observed call prices via
-  L-BFGS-B minimisation of the in-sample RMSE; uses the FFT pricer internally
-  so calibration is numerically cheap (~0.5 ms per function evaluation).
+  least squares; uses the FFT pricer internally.
 * Add Python type annotations to all files in
   ``stochastic.processes.diffusion``.
 * Add ``HestonProcess`` to ``stochastic.processes.diffusion.__all__``.

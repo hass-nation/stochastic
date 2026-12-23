@@ -1345,63 +1345,6 @@ class TestPriceEuropeanFFT:
 
 
 # ---------------------------------------------------------------------------
-# HestonProcess.fit (calibration)
-# ---------------------------------------------------------------------------
-
-
-class TestFitCalibration:
-    @pytest.fixture()
-    def simulated_log_returns(self) -> np.ndarray:
-        proc = HestonProcess(
-            mu=0.05, kappa=2.0, theta=0.04, sigma=0.3, rho=-0.7,
-            initial_variance=0.04, t=5.0, rng=np.random.default_rng(600),
-        )
-        prices, _ = proc.sample(1260)  # 5 years daily
-        return np.diff(np.log(prices))
-
-    def test_returns_heston_process(self, simulated_log_returns: np.ndarray) -> None:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            fitted = HestonProcess.fit(simulated_log_returns, dt=1 / 252)
-        assert isinstance(fitted, HestonProcess)
-
-    def test_fitted_kappa_positive(self, simulated_log_returns: np.ndarray) -> None:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            fitted = HestonProcess.fit(simulated_log_returns, dt=1 / 252)
-        assert fitted.kappa > 0.0
-
-    def test_fitted_theta_positive(self, simulated_log_returns: np.ndarray) -> None:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            fitted = HestonProcess.fit(simulated_log_returns, dt=1 / 252)
-        assert fitted.theta > 0.0
-
-    def test_fitted_sigma_positive(self, simulated_log_returns: np.ndarray) -> None:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            fitted = HestonProcess.fit(simulated_log_returns, dt=1 / 252)
-        assert fitted.sigma > 0.0
-
-    def test_fitted_rho_in_range(self, simulated_log_returns: np.ndarray) -> None:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            fitted = HestonProcess.fit(simulated_log_returns, dt=1 / 252)
-        assert -1.0 < fitted.rho < 1.0
-
-    def test_too_few_returns_raises(self) -> None:
-        with pytest.raises(ValueError, match="at least 10"):
-            HestonProcess.fit(np.array([0.01, 0.02, -0.01]), dt=1 / 252)
-
-    def test_fitted_theta_near_true_value(self, simulated_log_returns: np.ndarray) -> None:
-        """Fitted θ should be within an order of magnitude of the true 0.04."""
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            fitted = HestonProcess.fit(simulated_log_returns, dt=1 / 252)
-        assert 0.001 <= fitted.theta <= 0.5
-
-
-# ---------------------------------------------------------------------------
 # Convergence tests: Euler-Maruyama schemes converge as n → ∞
 # ---------------------------------------------------------------------------
 
@@ -1965,11 +1908,11 @@ class TestCharacteristicFunctionOptionPricing:
 class TestCoverage:
     """Targeted tests for edge-case code paths not covered by statistical tests."""
 
-    def test_qe_scalar_exponential_branch_zero_return(self) -> None:
+    def test_qe_exponential_branch_zero_return(self) -> None:
         """QE exponential branch returns 0.0 when the uniform U ≤ p.
 
         With ψ ≈ 100, p = (ψ-1)/(ψ+1) ≈ 0.98. When U ≤ 0.98 the variance
-        collapses to 0. We call _qe_next_variance directly with u_v=0.0.
+        collapses to 0. We call _qe_next_variance directly with U_v=0.0.
         """
         proc = HestonProcess(
             mu=0.0, kappa=0.5, theta=0.04, sigma=2.0,
@@ -1978,15 +1921,14 @@ class TestCoverage:
             t=5.0,
         )
         v_next = proc._qe_next_variance(
-            v_k=0.04, delta_t=5.0, z_v=0.0, u_v=0.0
+            np.array([0.04]), 5.0, np.array([0.0]), np.array([0.0])
         )
-        assert v_next == 0.0
+        assert v_next[0] == 0.0
 
-    def test_qe_scalar_exponential_branch_nonzero_return(self) -> None:
+    def test_qe_exponential_branch_nonzero_return(self) -> None:
         """QE exponential branch returns the log-inverse-CDF when U > p.
 
-        With u_v=1.0 - ε, the condition u_v > p holds (p < 1 always) and the
-        log formula at line 480 executes.
+        With U_v=1.0 - ε, the condition U_v > p holds (p < 1 always).
         """
         proc = HestonProcess(
             mu=0.0, kappa=0.5, theta=0.04, sigma=2.0,
@@ -1995,67 +1937,9 @@ class TestCoverage:
             t=5.0,
         )
         v_next = proc._qe_next_variance(
-            v_k=0.04, delta_t=5.0, z_v=0.0, u_v=0.9999
+            np.array([0.04]), 5.0, np.array([0.0]), np.array([0.9999])
         )
-        assert v_next >= 0.0  # log-CDF inversion always produces nonneg V
-
-    def test_qe_scalar_degenerate_zero_s2(self) -> None:
-        """_qe_next_variance returns the conditional mean when s2 = 0.
-
-        When _theta=0 and v_k=0, both m and s2 collapse to 0.
-        The defensive guard fires and returns m=0 (not dividing by m to find ψ).
-        Bypasses the theta validator by setting the private attribute directly —
-        this mimics what would happen with extreme numerical parameter combinations.
-        """
-        import warnings
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            proc = HestonProcess(
-                mu=0.0, kappa=2.0, theta=1e-15, sigma=0.3,
-                rho=0.0, initial_variance=0.0,
-            )
-        # Force _theta=0 to make s2 exactly 0 (bypasses setter validation)
-        proc._theta = 0.0
-        v_next = proc._qe_next_variance(
-            v_k=0.0, delta_t=1.0 / 252, z_v=0.0, u_v=0.5
-        )
-        assert v_next == 0.0
-
-    def test_fit_boundary_guard(self) -> None:
-        """neg_log_likelihood returns 1e12 for out-of-bounds parameters.
-        Verify fit() still returns a sensible result when optimiser encounters
-        the boundary (the optimiser may visit invalid regions and receive 1e12).
-        """
-        rng = np.random.default_rng(42)
-        proc = HestonProcess(mu=0.05, kappa=2.0, theta=0.04, sigma=0.3,
-                             rho=-0.5, initial_variance=0.04, rng=rng)
-        P, _ = proc.sample_paths(252, paths=1)
-        log_ret = np.diff(np.log(P[0]))
-        # Fit from data — optimiser will explore boundary regions internally
-        fitted = HestonProcess.fit(log_ret, dt=1.0 / 252, n_restarts=2,
-                                   rng=np.random.default_rng(0))
-        assert isinstance(fitted, HestonProcess)
-        assert fitted._kappa > 0
-        assert fitted._theta > 0
-        assert fitted._sigma > 0
-        assert -1.0 < fitted._rho < 1.0
-
-    def test_fit_convergence_warning(self) -> None:
-        """fit() emits UserWarning if the optimiser reports non-convergence.
-        We trigger this by using a degenerate (constant) return series where
-        the likelihood landscape is flat and convergence is unreliable.
-        """
-        # Constant returns → gradient near zero → optimiser may not converge
-        # Use exactly 1 restart to reduce chance of accidental convergence
-        constant_returns = np.zeros(30)
-        # This may or may not warn; main check is it returns a HestonProcess
-        try:
-            fitted = HestonProcess.fit(constant_returns, dt=1.0 / 252,
-                                       n_restarts=1,
-                                       rng=np.random.default_rng(0))
-            assert isinstance(fitted, HestonProcess)
-        except RuntimeError:
-            pass  # RuntimeError is acceptable when all restarts fail
+        assert v_next[0] > 0.0
 
     def test_cf_array_input_matches_scalar(self) -> None:
         """CF(u array) == [CF(u_i) for u_i in array]."""
@@ -2066,3 +1950,93 @@ class TestCoverage:
         for i, u in enumerate(u_arr):
             scalar = complex(proc.characteristic_function(u, t=1.0))
             assert abs(batch[i] - scalar) < 1e-12
+
+
+# ---------------------------------------------------------------------------
+# Accuracy against semi-analytic prices
+# ---------------------------------------------------------------------------
+
+
+def _exact_call(proc: HestonProcess, strike: float, r: float, s0: float = 1.0) -> float:
+    """Call price by numerical integration (Gil-Pelaez), for ``proc.mu == r``."""
+    from scipy.integrate import quad
+
+    def probability(shift: complex) -> float:
+        norm = proc.characteristic_function(shift, proc.t, s0)
+
+        def integrand(u: float) -> float:
+            phi = proc.characteristic_function(u + shift, proc.t, s0) / norm
+            return float((np.exp(-1j * u * np.log(strike)) * phi / (1j * u)).real)
+
+        return 0.5 + quad(integrand, 1e-9, 300, limit=400)[0] / np.pi
+
+    discount = np.exp(-r * proc.t)
+    return s0 * probability(-1j) - strike * discount * probability(0j)
+
+
+class TestAccuracy:
+    """The parameters violate the Feller condition, which is typical for equities."""
+
+    PARAMS = dict(kappa=0.5, theta=0.04, sigma=1.0, rho=-0.9, initial_variance=0.04, t=5.0)
+
+    def make(self, **kwargs: object) -> HestonProcess:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return HestonProcess(**{**self.PARAMS, "rng": np.random.default_rng(3), **kwargs})
+
+    @pytest.mark.parametrize("mu", [0.0, 0.03, 0.1])
+    @pytest.mark.parametrize("s0", [1.0, 100.0])
+    def test_fft_uses_the_risk_free_rate_as_drift(self, mu: float, s0: float) -> None:
+        r = 0.03
+        exact = self.make(mu=r)
+        strikes, prices = self.make(mu=mu).price_european_fft(r, initial=s0)
+        for moneyness in (0.8, 1.0, 1.2):
+            i = int(np.argmin(np.abs(strikes - moneyness * s0)))
+            assert prices[i] == pytest.approx(_exact_call(exact, strikes[i], r, s0), abs=1e-6 * s0)
+
+    def test_smile_does_not_depend_on_the_unit_of_the_price(self) -> None:
+        strikes, vols = self.make().implied_vol_smile(0.03)
+        strikes_100, vols_100 = self.make().implied_vol_smile(0.03, initial=100.0)
+        near = np.linspace(0.8, 1.2, 9)
+        np.testing.assert_allclose(
+            np.interp(near, strikes, vols), np.interp(100 * near, strikes_100, vols_100), atol=1e-4
+        )
+
+    @pytest.mark.parametrize("antithetic", [False, True])
+    @pytest.mark.parametrize("strike", [0.8, 1.0, 1.3])
+    def test_qe_prices_with_large_steps(self, strike: float, antithetic: bool) -> None:
+        proc = self.make(scheme="quadratic-exponential")
+        price, se = proc.price_european(
+            strike, 0.0, n=40, paths=100_000, antithetic=antithetic
+        )
+        assert abs(price - _exact_call(self.make(), strike, 0.0)) < 4 * se + 5e-4
+
+    def test_antithetic_standard_error(self) -> None:
+        """The reported error must match the spread of repeated estimates."""
+        proc = self.make(t=1.0, sigma=0.3)
+        runs = [proc.price_european(0.9, 0.0, n=5, paths=500) for _ in range(400)]
+        spread = np.std([price for price, _ in runs])
+        assert np.mean([se for _, se in runs]) == pytest.approx(spread, rel=0.15)
+
+    def test_odd_number_of_antithetic_paths_raises(self) -> None:
+        with pytest.raises(ValueError, match="even"):
+            self.make().sample_paths(5, paths=3, antithetic=True)
+
+    @pytest.mark.parametrize("scheme", sorted(HestonProcess.SCHEMES))
+    def test_sample_at_uses_the_scheme(self, scheme: str) -> None:
+        """On a uniform grid, all samplers draw the same path."""
+        expected = self.make(scheme=scheme).sample(10)
+        actual = self.make(scheme=scheme).sample_at(np.linspace(0, 5, 11))
+        np.testing.assert_allclose(actual, expected, rtol=1e-9)
+
+    def test_calibration_recovers_the_parameters(self) -> None:
+        true = [1.5, 0.05, 0.4, -0.7, 0.08]
+        proc = HestonProcess(0.03, *true)
+        strikes = np.linspace(70, 130, 13)
+        prices = [_exact_call(proc, k, 0.03, 100.0) for k in strikes]
+        f = HestonProcess.fit_to_smile(
+            strikes, prices, risk_free_rate=0.03, t=1.0, initial=100.0,
+            rng=np.random.default_rng(0),
+        )
+        fitted = [f.kappa, f.theta, f.sigma, f.rho, f.initial_variance]
+        np.testing.assert_allclose(fitted, true, rtol=0.01)

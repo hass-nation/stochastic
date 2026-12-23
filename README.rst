@@ -212,7 +212,7 @@ and its instantaneous variance :math:`V_t`.
     # Single path: returns (prices, variances) each of length n+1
     prices, variances = proc.sample(252)
 
-    # Vectorised Monte Carlo: ~31× faster than a loop of sample()
+    # Vectorised Monte Carlo
     prices_mc, vars_mc = proc.sample_paths(252, paths=10_000)
 
     # Arbitrary time grid (e.g. quarterly observation dates)
@@ -228,11 +228,11 @@ and its instantaneous variance :math:`V_t`.
         strike=1.0, risk_free_rate=0.05, paths=50_000
     )
 
-    # FFT option pricer: 4096 strikes in ~0.5 ms (exact CF, no simulation)
+    # FFT option pricer: 4096 strikes at once (no simulation)
     strikes, call_prices = proc.price_european_fft(risk_free_rate=0.05)
 
     # Implied volatility smile (BS inversion of FFT prices)
-    strikes, implied_vols = proc.implied_vol_smile(risk_free_rate=0.05)
+    smile_strikes, implied_vols = proc.implied_vol_smile(risk_free_rate=0.05)
 
     # Variance swap fair strike (closed-form)
     kvar = proc.variance_swap_rate()   # annualised fair variance
@@ -240,9 +240,11 @@ and its instantaneous variance :math:`V_t`.
     # Characteristic function for Fourier-based pricing
     phi = proc.characteristic_function(np.linspace(0, 10, 100), t=1.0)
 
-    # Calibration from observed log-returns
-    log_returns = np.diff(np.log(prices))
-    fitted = HestonProcess.fit(log_returns, dt=1 / 252)
+    # Calibration to the prices of calls with the same maturity
+    near = (strikes > 0.8) & (strikes < 1.2)
+    fitted = HestonProcess.fit_to_smile(
+        strikes[near], call_prices[near], risk_free_rate=0.05, t=1.0
+    )
 
 Four variance discretisation schemes are available via the ``scheme``
 parameter:

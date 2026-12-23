@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import warnings
+from functools import partial
 from typing import Optional, Tuple, Union
 
 import numpy as np
@@ -100,7 +101,7 @@ class HestonProcess(BaseTimeProcess):
         ``'partial-truncation'`` truncates only inside the diffusion term,
         leaving the drift unrestricted.
         ``'quadratic-exponential'`` uses the moment-matched QE scheme of
-        Andersen (2008), which samples the exact conditional distribution of
+        Andersen (2008), which matches the conditional mean and variance of
         :math:`V_{k+1} | V_k` and avoids all ad-hoc truncation.
     :param float t: the right-hand endpoint of the time interval
         :math:`[0, t]`.  Default ``1.0``.
@@ -513,7 +514,7 @@ class HestonProcess(BaseTimeProcess):
         S0 = float(initial)
 
         strikes, prices = self.price_european_fft(
-            risk_free_rate=r, alpha=alpha, n_fft=n_fft, d_u=d_u
+            risk_free_rate=r, alpha=alpha, n_fft=n_fft, d_u=d_u, initial=S0
         )
 
         def bs_call(K: float, sigma: float) -> float:
@@ -544,78 +545,20 @@ class HestonProcess(BaseTimeProcess):
 
     def _qe_next_variance(
         self,
-        v_k: float,
-        delta_t: float,
-        z_v: float,
-        u_v: float,
-    ) -> float:
-        r"""Advance the variance by one step using the Quadratic Exponential scheme.
-
-        Implements Andersen (2008) Algorithm 2 for the CIR variance process.
-        Samples the approximate conditional distribution of :math:`V_{k+1}|V_k`
-        by matching the first two conditional moments.
-
-        :param float v_k: current variance :math:`V_k \geq 0`.
-        :param float delta_t: time increment :math:`\Delta t`.
-        :param float z_v: standard normal used in the quadratic branch.
-        :param float u_v: standard uniform used in the exponential branch.
-        :returns: next variance :math:`V_{k+1}`.
-        """
-        kappa = self._kappa
-        theta = self._theta
-        sigma = self._sigma
-        psi_c = self._QE_PSI_CRIT
-
-        e_kt: float = np.exp(-kappa * delta_t)
-        sigma2_kappa: float = sigma ** 2 / kappa
-
-        # Conditional mean and variance (Andersen eq. 17-18)
-        m: float = theta + (v_k - theta) * e_kt
-        s2: float = (
-            v_k * sigma2_kappa * e_kt * (1.0 - e_kt)
-            + 0.5 * theta * sigma2_kappa * (1.0 - e_kt) ** 2
-        )
-
-        if s2 <= 0.0:
-            return m  # degenerate: variance of variance is zero → return mean
-
-        psi: float = s2 / (m * m)
-
-        if psi <= psi_c:
-            # Quadratic branch: V(t+dt) ~ a*(b + Z)^2 (Andersen eq. 22-25)
-            inv_psi = 1.0 / psi
-            b2: float = 2.0 * inv_psi - 1.0 + np.sqrt(2.0 * inv_psi * (2.0 * inv_psi - 1.0))
-            b: float = np.sqrt(b2)
-            a: float = m / (1.0 + b2)
-            return float(a * (b + z_v) ** 2)
-        else:
-            # Exponential branch: V(t+dt) ~ exp(β) with mass at 0
-            # (Andersen eq. 26-28)
-            p: float = (psi - 1.0) / (psi + 1.0)
-            beta: float = (1.0 - p) / m
-            if u_v <= p:
-                return 0.0
-            else:
-                return float(np.log((1.0 - p) / (1.0 - u_v)) / beta)
-
-    def _qe_next_variance_vec(
-        self,
         v_arr: np.ndarray,
         delta_t: float,
         Z_v: np.ndarray,
         U_v: np.ndarray,
     ) -> np.ndarray:
-        """Vectorised QE step across all paths simultaneously.
+        """Advance the variances by one step of the Quadratic Exponential scheme.
 
-        Replaces the Python-loop-over-paths implementation in
-        :meth:`sample_paths` for the ``'quadratic-exponential'`` scheme.
-        Uses ``numpy`` masked operations to apply the quadratic and
-        exponential branches element-wise with no Python-level loop.
+        Implements Andersen (2008): the next variance is drawn from a
+        distribution with the exact conditional mean and variance.
 
         :param v_arr: current variances, shape ``(paths,)``.
         :param float delta_t: time step.
-        :param Z_v: standard normals for quadratic branch, shape ``(paths,)``.
-        :param U_v: standard uniforms for exponential branch, shape ``(paths,)``.
+        :param Z_v: standard normals for the quadratic branch.
+        :param U_v: standard uniforms for the exponential branch.
         :returns: next variances, shape ``(paths,)``.
         """
         kappa = self._kappa
@@ -635,12 +578,10 @@ class HestonProcess(BaseTimeProcess):
             + 0.5 * theta * sigma2_kappa * (1.0 - e_kt) ** 2
         )
 
-        # Guard against degenerate s2 ≤ 0
-        s2 = np.maximum(s2, 1e-12)
         psi: np.ndarray = s2 / (m ** 2)
 
         # --- Quadratic branch (psi ≤ psi_c) ---
-        inv_psi: np.ndarray = np.where(psi > 0, 1.0 / np.maximum(psi, 1e-12), 0.0)
+        inv_psi: np.ndarray = 1.0 / np.maximum(psi, 1e-12)
         b2_raw: np.ndarray = 2.0 * inv_psi - 1.0 + np.sqrt(
             np.maximum(2.0 * inv_psi * (2.0 * inv_psi - 1.0), 0.0)
         )
@@ -653,7 +594,6 @@ class HestonProcess(BaseTimeProcess):
         p_exp: np.ndarray = (psi - 1.0) / (psi + 1.0)
         m_safe: np.ndarray = np.maximum(m, 1e-12)
         beta: np.ndarray = (1.0 - p_exp) / m_safe
-        u_minus_p = U_v - p_exp
         v_exp: np.ndarray = np.where(
             U_v <= p_exp,
             0.0,
@@ -668,100 +608,84 @@ class HestonProcess(BaseTimeProcess):
     # Sampling
     # ------------------------------------------------------------------
 
-    def _sample(
-        self, n: int, initial: float = 1.0
+    def _simulate(
+        self,
+        steps: np.ndarray,
+        paths: int,
+        initial: float,
+        antithetic: bool = False,
     ) -> Tuple[np.ndarray, np.ndarray]:
-        """Core Euler–Maruyama sampler; returns ``(prices, variances)``."""
-        check_positive_integer(n)
+        """Simulate ``paths`` paths over the time steps ``steps`` with :attr:`scheme`."""
         check_numeric(initial, "initial")
         initial_f = float(initial)
         if initial_f <= 0.0:
             raise ValueError(
                 f"initial asset price must be positive; got {initial_f!r}."
             )
+        if antithetic and paths % 2:
+            raise ValueError("paths must be even with antithetic=True.")
 
-        delta_t: float = self.t / n
-        sqrt_dt: float = np.sqrt(delta_t)
-
-        rng = self.rng
-
-        sqrt_one_minus_rho2: float = np.sqrt(1.0 - self._rho ** 2)
         kappa = self._kappa
         theta = self._theta
         sigma = self._sigma
+        rho = self._rho
         mu = self._mu
-        scheme = self._scheme
+        n = len(steps)
+        shape = (paths // 2 if antithetic else paths, n)
 
-        S: np.ndarray = np.empty(n + 1)
-        V: np.ndarray = np.empty(n + 1)
-        S[0] = initial_f
-        V[0] = self._initial_variance
+        def normal() -> np.ndarray:
+            z = self.rng.standard_normal(shape)
+            return np.concatenate([z, -z]) if antithetic else z
 
-        if scheme == "quadratic-exponential":
-            # QE scheme: variance advanced via moment-matching; price via standard
-            # log-Euler using V[k] (not v_avg) to preserve the martingale property.
-            # Using v_avg introduces systematic bias when ρ ≠ 0 because V[k+1] is
-            # correlated with dW_S through ρ.
-            Z1: np.ndarray = rng.standard_normal(n)  # independent price component
-            Z_v: np.ndarray = rng.standard_normal(n)  # QE quadratic branch normal
-            U_v: np.ndarray = rng.uniform(size=n)     # QE exponential branch selector
+        Z1 = normal()
+        Z2 = normal()
+        V: np.ndarray = np.empty((paths, n + 1))
+        V[:, 0] = self._initial_variance
 
+        if self._scheme == "quadratic-exponential":
+            U = self.rng.uniform(size=shape)
+            if antithetic:
+                U = np.concatenate([U, 1.0 - U])
             for k in range(n):
-                v_k: float = V[k]
-                v_pos: float = max(v_k, 0.0)
-
-                # QE step for variance (Z_v also used as corr. BM component below)
-                V[k + 1] = self._qe_next_variance(v_pos, delta_t, Z_v[k], U_v[k])
-
-                # Log-Euler for price using current V[k] — martingale-preserving
-                sqrt_v: float = np.sqrt(v_pos)
-                dW_S_k: float = sqrt_dt * (
-                    self._rho * Z_v[k] + sqrt_one_minus_rho2 * Z1[k]
-                )
-                S[k + 1] = S[k] * np.exp(
-                    (mu - 0.5 * v_pos) * delta_t + sqrt_v * dW_S_k
-                )
+                V[:, k + 1] = self._qe_next_variance(V[:, k], steps[k], Z2[:, k], U[:, k])
+            # Price given the variances (Andersen 2008, eq. 33). The correlation
+            # enters through the change of V, whichever branch drew it.
+            total = V[:, :-1] + V[:, 1:]
+            log_returns = (
+                (mu - rho * kappa * theta / sigma) * steps
+                + rho / sigma * np.diff(V, axis=1)
+                + 0.5 * (kappa * rho / sigma - 0.5) * steps * total
+                + np.sqrt(0.5 * (1.0 - rho ** 2) * steps * total) * Z1
+            )
         else:
-            # Euler-Maruyama based schemes (full-truncation, reflection, partial-truncation)
-            Z1 = rng.standard_normal(n)
-            Z2: np.ndarray = rng.standard_normal(n)
-
-            # Cholesky factorisation: dW^S = sqrt(dt)*Z1,
-            # dW^V = sqrt(dt)*(ρ·Z1 + √(1−ρ²)·Z2)
-            dW_S: np.ndarray = sqrt_dt * Z1
-            dW_V: np.ndarray = sqrt_dt * (self._rho * Z1 + sqrt_one_minus_rho2 * Z2)
-
+            truncate = np.abs if self._scheme == "reflection" else partial(np.maximum, 0.0)
+            shocks = sigma * np.sqrt(steps) * (rho * Z1 + np.sqrt(1.0 - rho ** 2) * Z2)
             for k in range(n):
-                v_k = V[k]
-
-                if scheme == "reflection":
-                    v_pos = abs(v_k)
-                elif scheme == "partial-truncation":
-                    v_pos = v_k if v_k > 0.0 else 0.0
-                else:
-                    v_pos = v_k if v_k > 0.0 else 0.0
-
-                sqrt_v = np.sqrt(v_pos)
-
-                # Log-Euler for asset price — guarantees S_t > 0 at all times
-                S[k + 1] = S[k] * np.exp(
-                    (mu - 0.5 * v_pos) * delta_t + sqrt_v * dW_S[k]
+                v = V[:, k]
+                v_pos = truncate(v)
+                start = v_pos if self._scheme == "reflection" else v
+                reverting = v if self._scheme == "partial-truncation" else v_pos
+                V[:, k + 1] = (
+                    start
+                    + kappa * steps[k] * (theta - reverting)
+                    + np.sqrt(v_pos) * shocks[:, k]
                 )
+            # Log-Euler for the price guarantees S > 0
+            v_pos = truncate(V[:, :-1])
+            log_returns = (mu - 0.5 * v_pos) * steps + np.sqrt(v_pos * steps) * Z1
 
-                if scheme == "partial-truncation":
-                    V[k + 1] = (
-                        v_k
-                        + kappa * (theta - v_k) * delta_t
-                        + sigma * sqrt_v * dW_V[k]
-                    )
-                else:
-                    V[k + 1] = (
-                        v_k
-                        + kappa * (theta - v_pos) * delta_t
-                        + sigma * sqrt_v * dW_V[k]
-                    )
-
+        S: np.ndarray = np.empty((paths, n + 1))
+        S[:, 0] = initial_f
+        S[:, 1:] = initial_f * np.exp(np.cumsum(log_returns, axis=1))
         return S, V
+
+    def _sample(
+        self, n: int, initial: float = 1.0
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Simulate one path; returns ``(prices, variances)``."""
+        check_positive_integer(n)
+        S, V = self._simulate(np.full(n, self.t / n), 1, initial)
+        return S[0], V[0]
 
     def sample(
         self, n: int, initial: float = 1.0
@@ -872,100 +796,7 @@ class HestonProcess(BaseTimeProcess):
         """
         check_positive_integer(n)
         check_positive_integer(paths)
-        check_numeric(initial, "initial")
-        initial_f = float(initial)
-        if initial_f <= 0.0:
-            raise ValueError(
-                f"initial asset price must be positive; got {initial_f!r}."
-            )
-
-        delta_t: float = self.t / n
-        sqrt_dt: float = np.sqrt(delta_t)
-        rng = self.rng
-
-        # Antithetic variates: draw half the paths, mirror with −Z.
-        if antithetic:
-            half = paths // 2
-            Z1_half: np.ndarray = rng.standard_normal((half, n))
-            Z2_half: np.ndarray = rng.standard_normal((half, n))
-            Z1: np.ndarray = np.concatenate([Z1_half, -Z1_half], axis=0)
-            Z2: np.ndarray = np.concatenate([Z2_half, -Z2_half], axis=0)
-        else:
-            # Draw correlated increments for all paths and steps at once.
-            # Shape: (paths, n)
-            Z1 = rng.standard_normal((paths, n))
-            Z2 = rng.standard_normal((paths, n))
-
-        sqrt_one_minus_rho2: float = np.sqrt(1.0 - self._rho ** 2)
-        dW_S: np.ndarray = sqrt_dt * Z1
-        dW_V: np.ndarray = sqrt_dt * (self._rho * Z1 + sqrt_one_minus_rho2 * Z2)
-
-        S: np.ndarray = np.empty((paths, n + 1))
-        V: np.ndarray = np.empty((paths, n + 1))
-        S[:, 0] = initial_f
-        V[:, 0] = self._initial_variance
-
-        kappa = self._kappa
-        theta = self._theta
-        sigma = self._sigma
-        mu = self._mu
-
-        scheme = self._scheme
-
-        if scheme == "quadratic-exponential":
-            # Fully vectorised QE scheme — no Python loop over paths.
-            Z1_qe: np.ndarray = rng.standard_normal((paths, n))
-            Z_v_qe: np.ndarray = rng.standard_normal((paths, n))
-            U_v_qe: np.ndarray = rng.uniform(size=(paths, n))
-            sqrt_one_minus_rho2_qe: float = np.sqrt(1.0 - self._rho ** 2)
-
-            for k in range(n):
-                v_pos_arr: np.ndarray = np.maximum(V[:, k], 0.0)
-
-                # QE vectorised step for variance
-                v_next: np.ndarray = self._qe_next_variance_vec(
-                    v_pos_arr, delta_t, Z_v_qe[:, k], U_v_qe[:, k]
-                )
-                V[:, k + 1] = v_next
-
-                # Log-Euler for price with V[k] — preserves martingale
-                sqrt_v_arr: np.ndarray = np.sqrt(v_pos_arr)
-                dW_S_k: np.ndarray = sqrt_dt * (
-                    self._rho * Z_v_qe[:, k]
-                    + sqrt_one_minus_rho2_qe * Z1_qe[:, k]
-                )
-                S[:, k + 1] = S[:, k] * np.exp(
-                    (mu - 0.5 * v_pos_arr) * delta_t + sqrt_v_arr * dW_S_k
-                )
-        else:
-            for k in range(n):
-                v_k: np.ndarray = V[:, k]
-
-                if scheme == "reflection":
-                    v_pos: np.ndarray = np.abs(v_k)
-                else:
-                    v_pos = np.maximum(v_k, 0.0)
-
-                sqrt_v: np.ndarray = np.sqrt(v_pos)
-
-                S[:, k + 1] = S[:, k] * np.exp(
-                    (mu - 0.5 * v_pos) * delta_t + sqrt_v * dW_S[:, k]
-                )
-
-                if scheme == "partial-truncation":
-                    V[:, k + 1] = (
-                        v_k
-                        + kappa * (theta - v_k) * delta_t
-                        + sigma * sqrt_v * dW_V[:, k]
-                    )
-                else:
-                    V[:, k + 1] = (
-                        v_k
-                        + kappa * (theta - v_pos) * delta_t
-                        + sigma * sqrt_v * dW_V[:, k]
-                    )
-
-        return S, V
+        return self._simulate(np.full(n, self.t / n), paths, initial, antithetic)
 
     def sample_at(
         self,
@@ -1002,58 +833,8 @@ class HestonProcess(BaseTimeProcess):
             >>> bool(prices[0] == 1.0)
             True
         """
-        from stochastic.utils.validation import check_increments
-
-        times_arr: np.ndarray = np.asarray(times, dtype=float)
-        check_increments(times_arr)
-
-        check_numeric(initial, "initial")
-        initial_f = float(initial)
-        if initial_f <= 0.0:
-            raise ValueError(
-                f"initial asset price must be positive; got {initial_f!r}."
-            )
-
-        # Prepend t=0 if the caller did not include it
-        if times_arr[0] != 0.0:
-            times_arr = np.concatenate([[0.0], times_arr])
-
-        m: int = len(times_arr) - 1
-        rng = self.rng
-        sqrt_one_minus_rho2: float = np.sqrt(1.0 - self._rho ** 2)
-
-        kappa = self._kappa
-        theta = self._theta
-        sigma = self._sigma
-        mu = self._mu
-
-        S: np.ndarray = np.empty(len(times_arr))
-        V: np.ndarray = np.empty(len(times_arr))
-        S[0] = initial_f
-        V[0] = self._initial_variance
-
-        for k in range(m):
-            delta_t: float = float(times_arr[k + 1] - times_arr[k])
-            sqrt_dt: float = np.sqrt(delta_t)
-
-            Z1: float = rng.standard_normal()
-            Z2: float = rng.standard_normal()
-            dW_S: float = sqrt_dt * Z1
-            dW_V: float = sqrt_dt * (self._rho * Z1 + sqrt_one_minus_rho2 * Z2)
-
-            v_pos: float = V[k] if V[k] > 0.0 else 0.0
-            sqrt_v: float = np.sqrt(v_pos)
-
-            S[k + 1] = S[k] * np.exp(
-                (mu - 0.5 * v_pos) * delta_t + sqrt_v * dW_S
-            )
-            V[k + 1] = (
-                V[k]
-                + kappa * (theta - v_pos) * delta_t
-                + sigma * sqrt_v * dW_V
-            )
-
-        return S, V
+        S, V = self.sample_paths_at(times, initial=initial)
+        return S[0], V[0]
 
     def sample_paths_at(
         self,
@@ -1092,54 +873,9 @@ class HestonProcess(BaseTimeProcess):
         check_increments(times_arr)
 
         check_positive_integer(paths, "paths")
-
-        check_numeric(initial, "initial")
-        initial_f = float(initial)
-        if initial_f <= 0.0:
-            raise ValueError(
-                f"initial asset price must be positive; got {initial_f!r}."
-            )
-
         if times_arr[0] != 0.0:
             times_arr = np.concatenate([[0.0], times_arr])
-
-        m: int = len(times_arr) - 1
-        n_out: int = len(times_arr)
-        rng = self.rng
-
-        sqrt_one_minus_rho2: float = np.sqrt(1.0 - self._rho ** 2)
-        kappa = self._kappa
-        theta = self._theta
-        sigma = self._sigma
-        mu = self._mu
-
-        S: np.ndarray = np.empty((paths, n_out))
-        V: np.ndarray = np.empty((paths, n_out))
-        S[:, 0] = initial_f
-        V[:, 0] = self._initial_variance
-
-        for k in range(m):
-            delta_t: float = float(times_arr[k + 1] - times_arr[k])
-            sqrt_dt: float = np.sqrt(delta_t)
-
-            Z1: np.ndarray = rng.standard_normal(paths)
-            Z2: np.ndarray = rng.standard_normal(paths)
-            dW_S: np.ndarray = sqrt_dt * Z1
-            dW_V: np.ndarray = sqrt_dt * (self._rho * Z1 + sqrt_one_minus_rho2 * Z2)
-
-            v_pos: np.ndarray = np.maximum(V[:, k], 0.0)
-            sqrt_v: np.ndarray = np.sqrt(v_pos)
-
-            S[:, k + 1] = S[:, k] * np.exp(
-                (mu - 0.5 * v_pos) * delta_t + sqrt_v * dW_S
-            )
-            V[:, k + 1] = (
-                V[:, k]
-                + kappa * (theta - v_pos) * delta_t
-                + sigma * sqrt_v * dW_V
-            )
-
-        return S, V
+        return self._simulate(np.diff(times_arr), paths, initial)
 
     # ------------------------------------------------------------------
     # Convenience: Monte Carlo option pricing
@@ -1220,7 +956,10 @@ class HestonProcess(BaseTimeProcess):
         discount: float = np.exp(-r * self.t)
         discounted = discount * payoffs
         price: float = float(discounted.mean())
-        std_error: float = float(discounted.std() / np.sqrt(paths))
+        if antithetic:
+            # The two paths of a pair are dependent, the pairs are not
+            discounted = discounted.reshape(2, -1).mean(axis=0)
+        std_error: float = float(discounted.std() / np.sqrt(len(discounted)))
 
         return price, std_error
 
@@ -1334,9 +1073,10 @@ class HestonProcess(BaseTimeProcess):
         u: np.ndarray = j * d_u
 
         # Carr-Madan integrand ψ(u; α) = e^{-rT} φ(u-(α+1)i) / denominator
-        phi_vals: np.ndarray = self.characteristic_function(
-            u - 1j * (alpha + 1.0), t=T, s0=S0
-        )
+        u_damped: np.ndarray = u - 1j * (alpha + 1.0)
+        phi_vals: np.ndarray = self.characteristic_function(u_damped, t=T, s0=S0)
+        # Replace the drift mu by the risk-free rate
+        phi_vals = phi_vals * np.exp(1j * u_damped * (r - self._mu) * T)
         denom: np.ndarray = (
             alpha ** 2 + alpha - u ** 2 + 1j * u * (2.0 * alpha + 1.0)
         )
@@ -1510,153 +1250,6 @@ class HestonProcess(BaseTimeProcess):
     # ------------------------------------------------------------------
 
     @classmethod
-    def fit(
-        cls,
-        log_returns: np.ndarray,
-        dt: float,
-        n_restarts: int = 3,
-        rng: Optional[np.random.Generator] = None,
-    ) -> "HestonProcess":
-        r"""Calibrate Heston parameters from an observed log-return series.
-
-        Uses *approximate maximum likelihood* via the Euler discretisation
-        of the variance process.  Because the variance :math:`V_t` is latent
-        (unobservable), the variance is *filtered* using the squared
-        log-return as a noisy proxy:
-
-        .. math::
-
-            \hat{V}_k = \frac{(\ln S_{k} - \ln S_{k-1})^2}{\Delta t}
-
-        and a Gaussian log-likelihood is then constructed for the variance
-        innovations.  This is a fast, closed-form approximation suitable
-        for initial parameter estimation; for production use a particle
-        filter or the exact likelihood should be preferred.
-
-        :param log_returns: 1-D array of observed log-returns
-            :math:`r_k = \ln(S_k / S_{k-1})`.
-        :param float dt: time step between observations (e.g. ``1/252`` for
-            daily data).
-        :param int n_restarts: number of random initialisation restarts for
-            the optimiser.  Default ``3``.
-        :param rng: optional RNG for the returned process.
-        :returns: a new :class:`HestonProcess` with calibrated parameters.
-
-        Example::
-
-            >>> import numpy as np
-            >>> from stochastic.processes.diffusion import HestonProcess
-            >>> rng = np.random.default_rng(0)
-            >>> proc = HestonProcess(
-            ...     mu=0.05, kappa=2.0, theta=0.04, sigma=0.3, rho=-0.7,
-            ...     initial_variance=0.04, rng=rng,
-            ... )
-            >>> prices, _ = proc.sample(500)
-            >>> log_ret = np.diff(np.log(prices))
-            >>> fitted = HestonProcess.fit(log_ret, dt=1/252)
-            >>> isinstance(fitted, HestonProcess)
-            True
-        """
-        import warnings as _w
-        from scipy.optimize import minimize  # type: ignore[import-untyped]
-
-        r = np.asarray(log_returns, dtype=float)
-        n = len(r)
-        if n < 10:
-            raise ValueError(
-                f"Need at least 10 log-returns for calibration; got {n}."
-            )
-
-        # Proxy variance: squared log-return / dt
-        v_proxy: np.ndarray = r ** 2 / dt
-
-        def neg_log_likelihood(params: np.ndarray) -> float:
-            mu_p, kappa_p, theta_p, sigma_p, rho_p = params
-            # Enforce positivity constraints softly via exp/sigmoid transforms
-            if kappa_p <= 0 or theta_p <= 0 or sigma_p <= 0:
-                return 1e12
-            if not (-1.0 < rho_p < 1.0):
-                return 1e12
-
-            # Predicted variance at each step (Euler mean)
-            v_pred: np.ndarray = np.empty(n)
-            v_pred[0] = theta_p
-            for k in range(1, n):
-                v_k = v_proxy[k - 1]
-                v_pos_k = v_k if v_k > 0.0 else 0.0
-                v_pred[k] = (
-                    v_k
-                    + kappa_p * (theta_p - v_pos_k) * dt
-                )
-
-            # Variance of variance innovations
-            v_pos_arr = np.maximum(v_proxy[:-1], 1e-8)
-            innovation_var = sigma_p ** 2 * v_pos_arr * dt
-
-            residuals = v_proxy[1:] - v_pred[:-1]
-            # Gaussian log-likelihood for variance innovations
-            ll = -0.5 * np.sum(
-                np.log(2.0 * np.pi * innovation_var)
-                + residuals ** 2 / innovation_var
-            )
-            return float(-ll)
-
-        best_result = None
-        best_val = np.inf
-        init_rng = np.random.default_rng(42)
-
-        for _ in range(n_restarts):
-            mu0 = float(np.mean(r) / dt)
-            kappa0 = float(init_rng.uniform(0.5, 5.0))
-            theta0 = float(np.mean(v_proxy))
-            sigma0 = float(init_rng.uniform(0.1, 0.8))
-            rho0 = float(init_rng.uniform(-0.9, 0.0))
-
-            x0 = np.array([mu0, kappa0, theta0, sigma0, rho0])
-            bounds = [
-                (None, None),       # mu: unbounded
-                (1e-3, 50.0),       # kappa > 0
-                (1e-6, 2.0),        # theta > 0
-                (1e-3, 5.0),        # sigma > 0
-                (-0.999, 0.999),    # rho in (-1, 1)
-            ]
-            with _w.catch_warnings():
-                _w.simplefilter("ignore")
-                result = minimize(
-                    neg_log_likelihood,
-                    x0,
-                    method="L-BFGS-B",
-                    bounds=bounds,
-                    options={"maxiter": 500, "ftol": 1e-9},
-                )
-            if result.fun < best_val:
-                best_val = result.fun
-                best_result = result
-
-        if best_result is None or not best_result.success:
-            _w.warn(
-                "HestonProcess.fit(): optimiser did not converge. "
-                "Returning best estimate found.",
-                UserWarning,
-                stacklevel=2,
-            )
-            if best_result is None:
-                raise RuntimeError("Calibration failed: no valid result.")
-
-        mu_f, kappa_f, theta_f, sigma_f, rho_f = best_result.x
-        with _w.catch_warnings():
-            _w.simplefilter("ignore", UserWarning)
-            return cls(
-                mu=float(mu_f),
-                kappa=float(np.clip(kappa_f, 1e-3, 50.0)),
-                theta=float(np.clip(theta_f, 1e-6, 2.0)),
-                sigma=float(np.clip(sigma_f, 1e-3, 5.0)),
-                rho=float(np.clip(rho_f, -0.999, 0.999)),
-                initial_variance=float(np.clip(theta_f, 1e-6, 2.0)),
-                rng=rng,
-            )
-
-    @classmethod
     def fit_to_smile(
         cls,
         strikes: np.ndarray,
@@ -1680,6 +1273,9 @@ class HestonProcess(BaseTimeProcess):
         Parameters are searched with multiple random starts to avoid local
         minima.  Parameter ``mu`` (drift) is fixed to ``risk_free_rate``
         (risk-neutral measure).
+
+        Exact prices determine the parameters, but with noisy prices of a
+        single maturity, ``kappa`` and ``theta`` in particular are uncertain.
 
         Parameters
         ----------
@@ -1723,7 +1319,8 @@ class HestonProcess(BaseTimeProcess):
             )
         """
         import warnings as _w  # local alias to avoid clash with module-level 'warnings'
-        from scipy.optimize import minimize  # type: ignore[import-untyped]
+        from scipy.interpolate import CubicSpline  # type: ignore[import-untyped]
+        from scipy.optimize import least_squares  # type: ignore[import-untyped]
 
         strikes_arr = np.asarray(strikes, dtype=float)
         prices_arr = np.asarray(market_prices, dtype=float)
@@ -1736,53 +1333,40 @@ class HestonProcess(BaseTimeProcess):
         T = float(t)
         S0 = float(initial)
 
-        def objective(params: np.ndarray) -> float:
+        def residuals(params: np.ndarray) -> np.ndarray:
             kappa_p, theta_p, sigma_p, rho_p, v0_p = params
-            if kappa_p <= 0 or theta_p <= 0 or sigma_p <= 0 or not (-1.0 < rho_p < 1.0) or v0_p <= 0:
-                return 1e12
-            try:
-                with _w.catch_warnings():
-                    _w.simplefilter("ignore", UserWarning)
-                    proc_tmp = cls(
-                        mu=r, kappa=kappa_p, theta=theta_p,
-                        sigma=sigma_p, rho=rho_p, initial_variance=v0_p,
-                        t=T,
-                    )
-                fft_strikes, fft_prices = proc_tmp.price_european_fft(
-                    risk_free_rate=r, initial=S0
+            with _w.catch_warnings():
+                _w.simplefilter("ignore", UserWarning)
+                proc_tmp = cls(
+                    mu=r, kappa=kappa_p, theta=theta_p,
+                    sigma=sigma_p, rho=rho_p, initial_variance=v0_p,
+                    t=T,
                 )
-                # Interpolate FFT prices to the market strikes
-                model_prices = np.interp(strikes_arr, fft_strikes, fft_prices)
-                return float(np.mean((model_prices - prices_arr) ** 2))
-            except Exception:
-                return 1e12
+            grid, grid_prices = proc_tmp.price_european_fft(risk_free_rate=r, initial=S0)
+            log_grid = np.log(grid)
+            near = np.abs(log_grid - np.log(S0)) <= width
+            model_prices = CubicSpline(log_grid[near], grid_prices[near])(log_strikes)
+            return (model_prices - prices_arr) / S0
+
+        log_strikes = np.log(strikes_arr)
+        # Part of the FFT grid that covers the strikes
+        width = float(np.max(np.abs(log_strikes - np.log(S0)))) + 0.1
 
         init_rng = np.random.default_rng(rng)
-        best_val = np.inf
+        lower = [1e-3, 1e-6, 1e-3, -0.999, 1e-6]  # kappa, theta, sigma, rho, v0
+        upper = [50.0, 2.0, 5.0, 0.999, 2.0]
         best_result = None
-        bounds = [
-            (1e-3, 50.0),    # kappa
-            (1e-6, 2.0),     # theta
-            (1e-3, 5.0),     # sigma
-            (-0.999, 0.999), # rho
-            (1e-6, 2.0),     # v0
-        ]
-
         for _ in range(n_restarts):
-            x0 = np.array([
-                float(init_rng.uniform(0.5, 5.0)),   # kappa
-                float(init_rng.uniform(0.01, 0.1)),  # theta
-                float(init_rng.uniform(0.1, 0.8)),   # sigma
-                float(init_rng.uniform(-0.8, 0.0)),  # rho
-                float(init_rng.uniform(0.01, 0.1)),  # v0
-            ])
-            result = minimize(
-                objective, x0, method="L-BFGS-B", bounds=bounds,
-                options={"maxiter": 500, "ftol": 1e-12},
+            x0 = init_rng.uniform([0.5, 0.01, 0.1, -0.8, 0.01], [5.0, 0.1, 0.8, 0.0, 0.1])
+            result = least_squares(
+                residuals, x0, bounds=(lower, upper), x_scale=[1.0, 0.05, 0.3, 0.5, 0.05],
+                ftol=1e-10, xtol=1e-8, gtol=1e-14, max_nfev=60,
             )
-            if result.fun < best_val:
-                best_val = result.fun
+            if best_result is None or result.cost < best_result.cost:
                 best_result = result
+            # An exact fit up to the accuracy of the FFT prices needs no restart
+            if best_result.cost < 1e-14 * len(strikes_arr):
+                break
 
         if best_result is None:
             raise RuntimeError("fit_to_smile: no valid result found.")
